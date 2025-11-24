@@ -1,4 +1,4 @@
-// FULLY UPDATED User/ChatRoom.jsx
+// User/ChatRoom.jsx
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useLocalSearchParams } from "expo-router";
@@ -6,6 +6,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   FlatList,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   StyleSheet,
   Text,
@@ -18,8 +19,8 @@ import {
   listenToMessages,
   markUserChatAsRead,
 } from "../../services/chatService";
-
-import { sendMessage } from "../../services/messageService";
+import { pickFile, uploadToSupabase } from "../../services/fileUploadService";
+import { sendFileMessage, sendMessage } from "../../services/messageService";
 
 export default function ChatRoom() {
   const { roomId } = useLocalSearchParams();
@@ -29,62 +30,50 @@ export default function ChatRoom() {
   const [user, setUser] = useState(null);
   const [typing, setTyping] = useState(false);
   const flatListRef = useRef(null);
+  
 
   // Load user profile
   useEffect(() => {
     const loadProfile = async () => {
       const keys = await AsyncStorage.getAllKeys();
-
       const profileKey = keys.find(
         (k) =>
           k.startsWith("aestheticai:client-profile:") ||
           k.startsWith("aestheticai:user-profile:")
       );
-
       if (!profileKey) {
         console.log("❌ No user profile key found");
         return;
       }
-
       const raw = await AsyncStorage.getItem(profileKey);
       if (!raw) {
         console.log("❌ No raw profile data");
         return;
       }
-
       const parsed = JSON.parse(raw);
       console.log("✅ USER LOADED:", parsed);
-
       setUser(parsed);
     };
-
     loadProfile();
   }, []);
 
   // Realtime messages listener
   useEffect(() => {
     if (!roomId || !user) return;
-
     const unsubscribe = listenToMessages(roomId, (msgs) => {
       setMessages(msgs);
       setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 80);
     });
-
     markUserChatAsRead(roomId).catch(() => {});
-
     return () => unsubscribe();
   }, [roomId, user]);
 
-  // Send message
+  // Send message (text)
   const handleSend = async () => {
     if (!text.trim() || !user) return;
-
     const messageText = text;
     setText("");
-
     const tempId = "temp-" + Date.now();
-
-    // Temporary bubble
     setMessages((prev) => [
       ...prev,
       {
@@ -92,20 +81,13 @@ export default function ChatRoom() {
         text: messageText,
         senderId: user.uid,
         senderType: "user",
+        type: "text",
         sending: true,
       },
     ]);
-
     flatListRef.current?.scrollToEnd({ animated: true });
-
     try {
-      const realId = await sendMessage(
-        roomId,
-        user.uid,
-        "user",
-        messageText
-      );
-
+      const realId = await sendMessage(roomId, user.uid, "user", messageText);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === tempId ? { ...m, id: realId, sending: false } : m
@@ -121,24 +103,79 @@ export default function ChatRoom() {
     }
   };
 
+  // Send file message
+  const handleFileSend = async () => {
+    if (!user) return;
+    const file = await pickFile();
+    if (!file) return;
+    const tempId = "temp-file-" + Date.now();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: tempId,
+        fileName: file.name,
+        fileType: file.mimeType,
+        senderId: user.uid,
+        senderType: "user",
+        type: "file",
+        sending: true,
+      },
+    ]);
+    flatListRef.current?.scrollToEnd({ animated: true });
+    try {
+      const uploaded = await uploadToSupabase(file);
+      if (!uploaded) throw new Error("Upload failed");
+      const realId = await sendFileMessage(
+        roomId,
+        user.uid,
+        "user",
+        uploaded.fileUrl,
+        uploaded.fileName,
+        uploaded.fileType
+      );
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === tempId
+            ? { ...m, id: realId, sending: false }
+            : m
+        )
+      );
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === tempId ? { ...m, sending: false, failed: true } : m
+        )
+      );
+      console.log("❌ file send failed", err);
+    }
+  };
+
   // Render message bubble
   const renderMessage = ({ item }) => {
-    const mine = item.senderType === "user"; // FIXED
+    const mine = item.senderType === "user";
+    if (item.type === "file") {
+      // file message UI
+      return (
+        <TouchableOpacity
+          style={[styles.message, mine ? styles.myMessage : styles.theirMessage]}
+          onPress={() => Linking.openURL(item.fileUrl)}
+        >
+          <Text style={[styles.messageText, !mine && { color: "#000" }]}>
+            📄 {item.fileName}
+          </Text>
+          {mine && item.sending && <Text style={styles.statusText}>uploading...</Text>}
+          {mine && item.failed && <Text style={styles.failedText}>failed</Text>}
+        </TouchableOpacity>
+      );
+    }
 
+    // text message UI
     return (
-      <View
-        style={[
-          styles.message,
-          mine ? styles.myMessage : styles.theirMessage,
-        ]}
-      >
+      <View style={[styles.message, mine ? styles.myMessage : styles.theirMessage]}>
         <Text style={[styles.messageText, !mine && { color: "#000" }]}>
           {item.text}
         </Text>
-
-        {mine && item.sending && (
-          <Text style={styles.statusText}>sending...</Text>
-        )}
+        {mine && item.sending && <Text style={styles.statusText}>sending...</Text>}
         {mine && item.failed && <Text style={styles.failedText}>failed</Text>}
       </View>
     );
@@ -163,6 +200,10 @@ export default function ChatRoom() {
         {typing && <Text style={styles.typingText}>Consultant is typing...</Text>}
 
         <View style={styles.inputContainer}>
+          <TouchableOpacity style={styles.attachBtn} onPress={handleFileSend}>
+            <Text style={styles.attachText}>📎</Text>
+          </TouchableOpacity>
+
           <TextInput
             style={styles.input}
             value={text}
@@ -237,6 +278,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#fff",
     borderTopWidth: 1,
     borderColor: "#ccc",
+  },
+  attachBtn: {
+    justifyContent: "center",
+    marginRight: 10,
+  },
+  attachText: {
+    fontSize: 22,
   },
   input: {
     flex: 1,

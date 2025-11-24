@@ -3,7 +3,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import React from "react";
 import { Text, TouchableOpacity, View } from "react-native";
-import { auth, db } from "../../config/firebase";
+import { auth } from "../../config/firebase";
 import { useNotifications } from "../../hooks/useNotification";
 
 export default function NotificationBell() {
